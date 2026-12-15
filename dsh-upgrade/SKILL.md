@@ -617,6 +617,7 @@ dsh --patch ~/.dsh-bili/.bili-acp.patch.yml --profile web --dump-config
 | 有没有撞车 | `grep '^- id:' \| sort \| uniq -d` |
 | 覆盖的 row 是否生效 | 看该 row 的 `config` / `inject` 是否含 patch 的值 |
 | DSH_HOME 是否分叉 | `ps eww -p <pid> \| grep DSH_HOME`，再 `readlink` 它的 profiles/sessions |
+| 代理进程还在不在 | `lsof -nP -iTCP:18787 -sTCP:LISTEN`（**别用 `bili <agent> --help` 探测**，见坑 C） |
 
 **常见形态**：`DSH_HOME` 指向一个独立目录（如 `~/.dsh-bili`），但该目录里
 `profiles`、`sessions`、`.credentials.yaml` 等全是**指向原 `~/.dsh` 的软链**。
@@ -664,6 +665,67 @@ dsh native compaction detected (N/M covered id(s) retained, checkpoint framing i
 判定：`--dump-config` 里 `grep -A5 "^- id: compaction-basic$"` 看顶层是否 `disabled: true`，
 再 `grep -n "id: compaction-basic"` 数出所有嵌套实例 —— 顶层那份配置是死的。
 凡 patch 只改 config 不改 `disabled`，先确认这条 row 到底有没有在跑。
+
+**坑 C：`bili <agent> --help` 不是只读命令 —— 会把线上代理轮换下线**
+
+想查 bili 的用法时执行了 `bili dsh --help`。它**不解析 `--help`**，照样走
+`runLaunch → ensureProxyRunning`，结果把正在服务的代理干掉了
+（实测 2026-12-15：dsh `0.2.2-rc.5`，线上代理 v0.1.218，磁盘上的 CLI v0.1.219）：
+
+```
+bili: rotating stale proxy http://127.0.0.1:18787 (pid 70550, running v0.1.218) — ours is v0.1.219; requesting graceful shutdown before taking over port 18787
+bili: failed to start: Error: bili: refusing to spawn a second writer — predecessor pid 70550 (port 18787) closed its listener but is still draining after 10000ms; its final flush still writes the shared session store, so a new writer would corrupt the index (#7156). It exits on its own — retry the launch in a moment, or stop it now: kill 70550
+```
+
+**原因**：`bili <agent> [args]` 是 launcher 子命令。bili 会自动升级，磁盘上的 CLI 比线上代理新 →
+线上代理被判为 stale → 被要求优雅退出；旧进程排空超过 10 s，新进程拒绝当第二个写入者并退出。
+最终**新旧都没了**，18787 无人监听。dsh 里的 `bili-native` 不会再拉一个，`bili.log` 变成：
+
+```
+[dsh-client] proxy respawn gave up — model traffic goes direct (uncompressed): send-failed
+[native-client] bili-native: oversized request refused locally instead of direct send — core text est ~4,322,312 tok
+[dsh-client] attach target http://127.0.0.1:18787 unreachable within the health deadline — NOT spawning a second instance (model channel is pinned to it); re-checks co...
+```
+
+后果（直到恢复为止）：所有模型请求**直连、不压缩**（缓存和压缩全丢），
+超出上限的大会话请求**直接被拒**。实测停机约 4 分钟。
+
+**判定**
+
+```sh
+lsof -nP -iTCP:18787 -sTCP:LISTEN     # 无输出 = 代理已掉
+pgrep -fl "bili start"                # 无输出 = 已无写入者，可以安全重启
+grep -E "proxy respawn|unreachable|recovered" ~/.local/state/billion-context/bili.log | tail -5
+```
+
+**修复**（必须等旧进程完全退出，否则撞「第二个写入者」保护）：用**线上 dsh 同一个 node**，
+按 launcher 的原始参数 `start --host 127.0.0.1 --port <端口>` 起一个脱离终端的代理
+（端口见 `~/.local/state/billion-context/port-zone.json`，dsh lane 是 18787）：
+
+```sh
+python3 - <<'PY'
+import os, subprocess
+h = os.path.expanduser('~')
+env = dict(os.environ); env.pop('BILLION_CONTEXT_PROXY', None)   # 这是 launcher 给「被代理的 agent」的，不传给代理本身
+subprocess.Popen([h + '/.nvm/versions/node/v24.22.2/bin/node', h + '/.local/bin/bili',
+                  'start', '--host', '127.0.0.1', '--port', '18787'],
+                 cwd=h, stdin=subprocess.DEVNULL,
+                 stdout=open('/tmp/bili-proxy-18787.out', 'ab'), stderr=subprocess.STDOUT,
+                 start_new_session=True, env=env)
+PY
+```
+
+不用重启 dsh：客户端会自动重连，`bili.log` 出现
+`attach target http://127.0.0.1:18787 recovered while waiting — attached` 和
+`proxy recovered — model requests resume compression (was direct)` 即恢复（起来的是磁盘上的当前版本，
+可能比原来新）。被拒的那条消息需要手动重发。
+
+**预防**
+
+- 查 bili 的状态/用法只用只读手段：`ps`、`lsof`、`bili.log`、直接读 `dist/` 源码。
+  **任何 `bili <agent> ...` 调用都当作一次启动**（`--help` 也不例外）。
+- `bili --version` 实测无副作用；它和 `bili.log` 里的 `[v=...]` 不一致，就说明下次启动会触发轮换。
+- 自己误操作打掉了线上服务：先确认进程退干净，再按原命令行恢复，并在汇报里写明停机窗口。
 
 ---
 
@@ -713,6 +775,7 @@ dsh plugin --profile web add "some-plugin@1.2.3"     # 不加 ^
 | 预检里 `cannot resolve profile bundle` | 坑 12（本地 link 插件，沙箱假象） |
 | 插件升级后 UI 在但功能报错、`/api/<plugin>/v1/*` 404 | 坑 13（宿主半没重载，重启 dsh web） |
 | 手机端弹 `gateway/input-invalid ... wire field "request" failed boundary validation` | 坑 11（第三方网关插件写死旧 Remote 契约） |
+| bili 代理掉线（18787 无人监听），日志 `model requests go direct (uncompressed)` / `oversized request refused locally` | 外挂 patch 模式 坑 C（`bili <agent> --help` 触发代理轮换） |
 
 ---
 
