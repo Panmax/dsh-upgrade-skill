@@ -649,7 +649,8 @@ grep -rlE "globalThis\.fetch\s*=" ~/.dsh/profiles/web/node_modules --include="*.
 实测命中 `@gausszhou/dsh-opencode-session-id`（它给 `opencode*` provider 注入 session 头）。
 bili 会截断，不会崩，但两层包装谁生效不确定。若该插件只在 `opencode*` provider 下有用、
 而当前默认 provider 不是它（例如走 bili 的 `magpie`），直接删掉即可：
-`dsh plugin --profile web remove <包名>`。
+`dsh plugin --profile web remove <包名>`。若之后卸载了 bili，这个冲突的成因（两个 fetch 包装叠加）
+就不存在了，需要时把插件装回即可。
 
 **坑 B：patch 里的 `config.auto: false` 打在已 `disabled: true` 的 row 上 —— 完全无效**
 
@@ -726,6 +727,22 @@ PY
   **任何 `bili <agent> ...` 调用都当作一次启动**（`--help` 也不例外）。
 - `bili --version` 实测无副作用；它和 `bili.log` 里的 `[v=...]` 不一致，就说明下次启动会触发轮换。
 - 自己误操作打掉了线上服务：先确认进程退干净，再按原命令行恢复，并在汇报里写明停机窗口。
+
+**卸载 bili 之后：核对清单**（2026-12-18 实测的卸载后状态，五项全满足 = 卸载干净且 dsh 不依赖它）
+
+```sh
+grep -n -i -E "bili|billion|18787" ~/.dsh/profiles/web/cordis.patch.yml ~/.dsh/profiles/web/package.json  # 无输出
+lsof -nP -iTCP:18787 -sTCP:LISTEN                                                                       # 无输出
+ls ~/.nvm/versions/node/*/lib/node_modules ~/.local/lib/node_modules 2>/dev/null | grep -i billion       # 无输出
+env | grep -c '^BILLION'                                                                                # 0
+dsh --profile web --dump-config 2>&1 >/dev/null | wc -l                                                 # 0
+```
+
+卸载时必须一起改的三处，否则代理一停模型请求就断：
+
+- provider 的 `baseURL` 去掉 `http://127.0.0.1:18787/bili/` 前缀，改回直连上游。
+- 启动命令去掉 `bili` 前缀，恢复成 `dsh web`（不再带 `--patch`）。
+- 上下文压缩回到 dsh 自带的 `compaction-basic`（preset 里那 4 份一直在跑，见坑 B）。
 
 ---
 
