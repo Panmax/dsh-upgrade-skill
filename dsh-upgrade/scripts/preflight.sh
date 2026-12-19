@@ -199,8 +199,8 @@ prod_snapshot() {
   {
     printf 'pid %s\n' "$(lsof -nP -iTCP:3080 -sTCP:LISTEN -t 2>/dev/null | sort | tr '\n' ' ')"
     lsof -nP -iTCP -sTCP:LISTEN -P -n 2>/dev/null | awk 'NR>1{print "listen " $9 " " $2}' | sort
-    printf 'guardl %s\n' "$(wc -l < "$HOME/.classup/lp-pm/context_guard.jsonl" 2>/dev/null | tr -d ' ')"
-    printf 'guards %s\n' "$(wc -l < "$HOME/.classup/lp-pm/source_guard.jsonl" 2>/dev/null | tr -d ' ')"
+    printf 'guardl %s\n' "$([ -f "$HOME/.classup/lp-pm/context_guard.jsonl" ] && wc -l < "$HOME/.classup/lp-pm/context_guard.jsonl" 2>/dev/null | tr -d ' ' || echo 0)"
+    printf 'guards %s\n' "$([ -f "$HOME/.classup/lp-pm/source_guard.jsonl" ] && wc -l < "$HOME/.classup/lp-pm/source_guard.jsonl" 2>/dev/null | tr -d ' ' || echo 0)"
     printf 'sessfiles %s\n' "$(find "$DSH_HOME_DIR/sessions" -type f 2>/dev/null | wc -l | tr -d ' ')"
     printf 'sesskb %s\n' "$(du -sk "$DSH_HOME_DIR/sessions" 2>/dev/null | awk '{print $1}')"
     printf 'cloudflared %s\n' "$(pgrep -fl cloudflared 2>/dev/null | wc -l | tr -d ' ')"
