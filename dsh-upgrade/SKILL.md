@@ -598,6 +598,36 @@ kill <PID> && dsh web
 > 的 `registerRoute` 路径即可确认。
 
 
+### 坑 14：0.3 起 `engines.dsh` 不兼容的 bundle 被**跳过**（不再静默加载）
+
+**症状**（`--dump-config` 或启动时 stderr，一条 bundle 一行）
+
+```
+dsh: skipping profile bundle "dsh-rewind-plugin": Error: Plugin dsh-rewind-plugin@0.24.1 is incompatible with dsh 0.3.0-rc.4: requirements {"engines.dsh":">=0.2.2-rc.1 <0.3.0-0"}. Running it may cause crashes or data loss. Update the plugin or install a plugin version compatible with this dsh runtime. To accept this risk explicitly, grant the exact-version exemption for dsh-rewind-plugin@0.24.1 on dsh 0.3.0-rc.4 with `dsh plugin allow-version` or the plugin manager, then retry the installation or restart dsh. Exact-version exemption: not active.
+```
+
+**原因**：0.3.0 起 loader 按插件的 `engines.dsh` 硬性校验——不满足就**跳过整个 bundle**
+（dsh 还能起，但那个插件的功能就没了）。同时多了个「exact-version exemption」口子：
+`dsh plugin allow-version`（或 plugin manager）可对**精确版本**放行，显式自担风险。
+
+**判定**
+
+```sh
+dsh --profile web --dump-config 2>&1 >/dev/null | grep "skipping profile bundle"
+# 列出被 skip 的包名 / 版本 / 声明的 engines.dsh
+```
+
+**修复**（按顺序）
+
+1. 升插件到支持当前 dsh 的版本：`dsh-rewind-plugin` 0.24.1 → 0.28.0（要求 `>=0.3.0-rc.1 <0.4.0-0`）、
+   `dsh-plugin-mobile-gateway` 0.12.4 → 0.13.0（0.3.0-rc.1 支持）
+2. 自研插件：实测后把 `engines.dsh` 上限提高（`<0.3.0-0` → `<0.4.0-0`）
+3. 临时：`dsh plugin allow-version` 给精确版本豁免（自担风险）
+
+> 注意：`preflight.sh` 以前把非空 stderr 只当 warn，会误报「预检通过」。
+> 0.3.0 的 skipping 警告全在 stderr——**stderr 非空 = 不算通过**（脚本已改成 bad）。
+
+
 ## 外挂 patch 模式（billion-context 的 `bili dsh` 这类）
 
 有些工具不改 profile，而是用 `--patch <file>` 在启动时叠一层。
@@ -793,6 +823,7 @@ dsh plugin --profile web add "some-plugin@1.2.3"     # 不加 ^
 | 插件升级后 UI 在但功能报错、`/api/<plugin>/v1/*` 404 | 坑 13（宿主半没重载，重启 dsh web） |
 | 手机端弹 `gateway/input-invalid ... wire field "request" failed boundary validation` | 坑 11（第三方网关插件写死旧 Remote 契约） |
 | bili 代理掉线（18787 无人监听），日志 `model requests go direct (uncompressed)` / `oversized request refused locally` | 外挂 patch 模式 坑 C（`bili <agent> --help` 触发代理轮换） |
+| stderr 出现 `skipping profile bundle ... is incompatible with dsh ...` | 坑 14（0.3 起 engines.dsh 强制校验，bundle 被跳过） |
 
 ---
 

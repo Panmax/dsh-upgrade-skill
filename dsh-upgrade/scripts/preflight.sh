@@ -143,7 +143,12 @@ DSH_HOME="$SB" timeout 120 node "$BIN" --profile "$PROFILE" --dump-config >"$DUM
 RC=$?
 if [ $RC -ne 0 ]; then bad "dump-config 失败 (exit $RC)"; head -20 "$ERR"; else ok "dump-config 成功"; fi
 
-if [ -s "$ERR" ]; then warn "stderr 输出:"; sed 's/^/    /' "$ERR" | head -15; else ok "stderr 为空"; fi
+if [ -s "$ERR" ]; then
+  bad "stderr 输出（非空 = 不算通过）:"
+  sed 's/^/    /' "$ERR" | head -15
+  SKIP=$(grep -c "skipping profile bundle" "$ERR" 2>/dev/null || true)
+  [ "${SKIP:-0}" -gt 0 ] && bad "有 ${SKIP} 个 bundle 被跳过（engines.dsh 不兼容，见 SKILL.md 坑 14）: $(grep -oE 'skipping profile bundle "[^"]+"' "$ERR" | cut -d'"' -f2 | tr '\n' ' ')"
+else ok "stderr 为空"; fi
 
 DUP=$(grep '^- id:' "$DUMP" 2>/dev/null | sed 's/^- id: //' | sort | uniq -d)
 if [ -n "$DUP" ]; then bad "重复行 id（会导致 duplicate loader entry id）:"; echo "$DUP" | sed 's/^/    /'; else ok "无重复行 id"; fi
