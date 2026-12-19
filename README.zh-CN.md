@@ -59,8 +59,11 @@ cp -r dsh-upgrade-skill/dsh-upgrade ~/.agents/skills/
 # 有没有新版本？（用 curl，不用 npm view —— 见坑 1）
 ~/.agents/skills/dsh-upgrade/scripts/check-update.sh
 
-# 在隔离 DSH_HOME 里预检某个版本，绝不碰生产环境
+# 在完全隔离的沙箱里预检某个版本，绝不碰生产环境
 ~/.agents/skills/dsh-upgrade/scripts/preflight.sh 0.2.2-rc.1 web 3999
+
+# 回归测试：跑一次预检，确认正式环境零影响（PID / 端口 / 日志 / 会话）
+~/.agents/skills/dsh-upgrade/scripts/test-preflight-isolation.sh 0.3.0-rc.4 3999
 ```
 
 `preflight.sh` 会依次做：
@@ -68,10 +71,12 @@ cp -r dsh-upgrade-skill/dsh-upgrade ~/.agents/skills/
 1. 确认版本在 registry 上真实存在
 2. 对比该版本要求的 Node 和你当前的 Node
 3. 装到 `~/.dsh/runtime/<版本>/`，使用**一次性 npm 缓存**（破掉坑 1）
-4. 把 `profiles` / `settings` / `sessions` / `storages` 复制到一个临时 `DSH_HOME`
-5. 跑 `--dump-config`，检查**重复行 id** 和 provider 是否丢失
-6. 在空闲端口真启动一次，盯 `startup failed`
-7. 打印「可以切换的确切命令」或「该查哪个坑」
+4. 建临时沙箱根：独立 `HOME` / `DSH_HOME` / `TMPDIR` / `XDG_*`，并清掉继承的 `DSH_*` 环境变量
+5. 把 `profiles` / `settings` / `sessions` / `storages` 复制进去（去掉 `storages/schedule.json`），并给沙箱 profile 追加 mobile-gateway override：`lanEnabled: false`（不抢 3081/3082）
+6. 跑 `--dump-config`，检查**重复行 id** 和 provider 是否丢失
+7. 在空闲端口 `--no-open --port 3999` 真启动一次，盯 `startup failed`
+8. 前后快照对比：正式 PID / 监听端口 / guard 日志 / 会话文件数 一致才 PASS
+9. 打印「可以切换的确切命令」或「该查哪个坑」
 
 退出码 `0` = 可以切，`1` = **不要切**。
 
@@ -85,15 +90,8 @@ RT="$HOME/.dsh/runtime/$VER"
 mkdir -p "$RT" && cd "$RT"
 npm install --no-audit --no-fund --cache "$(mktemp -d)" "@deepseek-ai/dsh@$VER"
 
-# 隔离预检
-SB=$(mktemp -d)
-cp -a "$HOME/.dsh/profiles" "$SB/"
-DSH_HOME="$SB" node "$RT/node_modules/@deepseek-ai/dsh/lib/bin.js" \
-  --profile web --dump-config >/tmp/after.txt 2>/tmp/after.err
-cat /tmp/after.err
-grep '^- id:' /tmp/after.txt | sort | uniq -d    # 必须为空
-DSH_HOME="$SB" node "$RT/node_modules/@deepseek-ai/dsh/lib/bin.js" \
-  --profile web --no-open --port 3999
+# 隔离预检（临时 HOME/DSH_HOME/TMPDIR/XDG + 清掉继承的 DSH_* 环境变量 —— 见 scripts/preflight.sh）
+~/.agents/skills/dsh-upgrade/scripts/preflight.sh "$VER" web 3999
 
 # 切换
 ln -sfn "$VER" "$HOME/.dsh/runtime/current"
@@ -111,7 +109,8 @@ dsh-upgrade/
 ├── SKILL.md                 # 心智模型 / 检查清单 / 三阶段流程 / 9 个坑位 / 分诊表
 └── scripts/
     ├── check-update.sh      # 不会被 npm 缓存骗的版本检查
-    └── preflight.sh         # 隔离安装 + 组装 + 启动验证
+    ├── preflight.sh         # 隔离安装 + 组装 + 启动验证
+    └── test-preflight-isolation.sh  # 回归测试：前后快照 diff，正式环境零影响
 ```
 
 ## 贡献

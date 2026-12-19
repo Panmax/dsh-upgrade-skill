@@ -1,17 +1,26 @@
 #!/usr/bin/env bash
-# preflight.sh — 在隔离环境里预检一个 dsh 版本，不碰生产 DSH_HOME
+# preflight.sh — 在完全隔离的沙箱里预检一个 dsh 版本，不碰生产
 #
 # 用法:
 #   ./preflight.sh <版本> [profile] [端口]
 # 例:
-#   ./preflight.sh 0.2.2-rc.1 web 3999
+#   ./preflight.sh 0.3.0-rc.4 web 3999
 #
 # 做的事:
 #   1. 装到 ~/.dsh/runtime/<版本>/（空 npm 缓存，绕开缓存过期）
-#   2. 把 profiles/settings/sessions/storages 复制到临时 HOME
-#   3. --dump-config 检查结构性错误（重复行 id、插件缺失、provider 丢失）
-#   4. 真启动一次，看能否稳定跑住
-#   5. 打印结论，不切换、不重启
+#   2. 建临时根：独立 HOME、DSH_HOME($HOME/.dsh)、TMPDIR、XDG_*
+#   3. 复制 profiles/settings/sessions/storages 到沙箱（去掉会触发外部的 state）
+#   4. --dump-config 检查结构性错误（重复行 id、插件缺失、provider 丢失）
+#   5. 真启动一次（--no-open --port <独立端口>），看能否稳定跑住
+#   6. 前后快照对比：正式服务 PID / 监听端口 / guard 日志 / 会话状态 不受影响
+#
+# 隔离要点（2026-12-19 修复，见 SKILL.md 坑 15）:
+#   - 只设 DSH_HOME 不够：插件用 os.homedir() 找 ~/.dsh 和 ~/.classup → 必须连 HOME 一起换
+#   - 继承的 DSH_* 环境变量（DSH_SESSION_ID / DSH_PROFILE_DIR / DSH_WEB_URL…）要清掉
+#   - dsh-plugin-mobile-gateway 的 lanEnabled 默认 true，会去 listen 3081（cloudflare 3082）
+#     → 只在沙箱 profile 的 cordis.patch.yml 里追加 override 把 lanEnabled 关掉
+#   - 不把 storages/schedule.json 带进沙箱 → 不触发正式定时任务
+#   - 不传 mobile-gateway 的 device/gateway/cloudflare 状态文件 → gateway 自动 disabled
 #
 # 退出码: 0=预检通过  1=预检失败  2=参数/环境错误
 
@@ -23,6 +32,10 @@ PORT="${3:-3999}"
 
 if [ -z "$VER" ]; then
   echo "用法: $0 <版本> [profile] [端口]" >&2
+  exit 2
+fi
+if [ "$PORT" = "3080" ]; then
+  echo "preflight: --port 必须是独立端口（不能是正式端口 3080）" >&2
   exit 2
 fi
 
@@ -103,15 +116,27 @@ else
   ok "已存在，跳过安装"
 fi
 
-# ---------------------------------------------------------------- 4. 隔离 HOME
+# ---------------------------------------------------------------- 4. 隔离环境（临时 HOME / DSH_HOME / TMPDIR / XDG）
 say "准备隔离环境"
-SB=$(mktemp -d)
+SB_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/dsh-preflight.XXXXXX")
+SB_HOME="$SB_ROOT/home"          # 临时 HOME：插件 os.homedir() 全部落在这里
+SB="$SB_HOME/.dsh"                 # 临时 DSH_HOME：与真实 $HOME/.dsh 同构
+SB_TMP="$SB_ROOT/tmp"
+mkdir -p "$SB_HOME" "$SB" "$SB_TMP" "$SB_ROOT/xdg-config" "$SB_ROOT/xdg-cache" "$SB_ROOT/xdg-data" "$SB_ROOT/xdg-state"
+
 cp -a "$DSH_HOME_DIR/profiles" "$SB/" 2>/dev/null || { bad "找不到 $DSH_HOME_DIR/profiles"; exit 2; }
-for f in settings.yaml.imported settings.yaml; do
-  [ -f "$DSH_HOME_DIR/$f" ] && cp "$DSH_HOME_DIR/$f" "$SB/" && break
+for f in settings.yaml.imported settings.yaml .env .credentials.yaml; do
+  [ -f "$DSH_HOME_DIR/$f" ] && cp "$DSH_HOME_DIR/$f" "$SB/" 2>/dev/null
 done
 [ -d "$DSH_HOME_DIR/sessions" ] && cp -a "$DSH_HOME_DIR/sessions" "$SB/"
 [ -d "$DSH_HOME_DIR/storages" ] && cp -a "$DSH_HOME_DIR/storages" "$SB/"
+
+# 隔离：不把会触发正式任务的 state 带进沙箱
+rm -f "$SB/storages/schedule.json"          # 定时任务状态：缺失 → 沙箱没有可触发的任务
+# 说明：mobile-gateway 的 device/state 文件（~/.dsh/mobile-gateway-devices.json*）从不复制
+#       → 沙箱里 gatewayState.mode 为空 → gatewayMode=disabled（不监听 3081/3082）
+#       → 其 Cloudflare Tunnel 状态文件也不存在 → tunnel disabled
+#       它们都在 $DSH_HOME 顶层，不在上面的复制清单里。
 
 # pnpm 给 `link:` 依赖生成的是**相对**软链（../../../../Code/...）。
 # 复制到 /tmp 后相对路径失效，会误报 "cannot resolve profile bundle"。
@@ -133,13 +158,64 @@ for nmdir in "$DSH_HOME_DIR"/profiles/*/node_modules; do
   prof=$(basename "$(dirname "$nmdir")")
   fix_relative_links "$nmdir" "$SB/profiles/$prof/node_modules"
 done
-ok "沙箱: $SB"
+
+# 沙箱 profile 的 cordis.patch.yml 追加：关掉 mobile-gateway 的 LAN 监听（否则会抢正式 3081 / 3082）。
+# 只动 lanEnabled（并复述该 row 的其余字段 —— cordis patch 的 config 是整块替换）。
+GW_PATCH="$SB/profiles/$PROFILE/cordis.patch.yml"
+if [ -f "$GW_PATCH" ] && ! grep -q 'dsh-upgrade preflight: mobile-gateway isolation' "$GW_PATCH"; then
+  cat >> "$GW_PATCH" <<'YAML'
+
+# dsh-upgrade preflight: mobile-gateway isolation —— 沙箱里关掉会抢 3081/3082 的监听
+- id: mobile-gateway
+  config:
+    gatewayEnabled: false
+    phoneContextEnabled: true
+    gatewayWaitTimeoutMs: 300000
+    requireAuth: true
+    adminLoopbackOnly: true
+    pairingTtlMs: 300000
+    lanEnabled: false
+    lanHost: 127.0.0.1
+    lanPort: 3081
+    publicUrlFile: /etc/dsh-mobile-gateway/public-url
+YAML
+fi
+
+# 清掉继承的 DSH_* 环境变量（都是正式会话的：DSH_SESSION_ID / DSH_PROFILE_DIR / DSH_WEB_URL…）
+SANDBOX_UNSET=()
+while IFS= read -r _v; do [ -n "$_v" ] && SANDBOX_UNSET+=(-u "$_v"); done < <(env | sed -n 's/^\(DSH_[A-Za-z0-9_]*\)=.*/\1/p')
+
+sandbox_env() {
+  env "${SANDBOX_UNSET[@]}" \
+    HOME="$SB_HOME" DSH_HOME="$SB" TMPDIR="$SB_TMP" \
+    XDG_CONFIG_HOME="$SB_ROOT/xdg-config" XDG_CACHE_HOME="$SB_ROOT/xdg-cache" \
+    XDG_DATA_HOME="$SB_ROOT/xdg-data" XDG_STATE_HOME="$SB_ROOT/xdg-state" \
+    "$@"
+}
+
+# 正式状态快照（跑之前/之后各一次，用来证明隔离有效）
+prod_snapshot() {
+  local out="$1"
+  {
+    printf 'pid %s\n' "$(lsof -nP -iTCP:3080 -sTCP:LISTEN -t 2>/dev/null | sort | tr '\n' ' ')"
+    lsof -nP -iTCP -sTCP:LISTEN -P -n 2>/dev/null | awk 'NR>1{print "listen " $9 " " $2}' | sort
+    printf 'guardl %s\n' "$(wc -l < "$HOME/.classup/lp-pm/context_guard.jsonl" 2>/dev/null | tr -d ' ')"
+    printf 'guards %s\n' "$(wc -l < "$HOME/.classup/lp-pm/source_guard.jsonl" 2>/dev/null | tr -d ' ')"
+    printf 'sessfiles %s\n' "$(find "$DSH_HOME_DIR/sessions" -type f 2>/dev/null | wc -l | tr -d ' ')"
+    printf 'sesskb %s\n' "$(du -sk "$DSH_HOME_DIR/sessions" 2>/dev/null | awk '{print $1}')"
+    printf 'cloudflared %s\n' "$(pgrep -fl cloudflared 2>/dev/null | wc -l | tr -d ' ')"
+  } > "$out"
+}
+SNAP_PRE="$SB_ROOT/snap-pre.txt"
+SNAP_POST="$SB_ROOT/snap-post.txt"
+prod_snapshot "$SNAP_PRE"
+ok "沙箱根: ${SB_ROOT}（HOME=${SB_HOME}, DSH_HOME=${SB}）"
 
 # ---------------------------------------------------------------- 5. dump-config
 say "组装配置"
 DUMP=/tmp/dsh-preflight-dump.txt
 ERR=/tmp/dsh-preflight-err.txt
-DSH_HOME="$SB" timeout 120 node "$BIN" --profile "$PROFILE" --dump-config >"$DUMP" 2>"$ERR"
+sandbox_env timeout 120 node "$BIN" --profile "$PROFILE" --dump-config >"$DUMP" 2>"$ERR"
 RC=$?
 if [ $RC -ne 0 ]; then bad "dump-config 失败 (exit $RC)"; head -20 "$ERR"; else ok "dump-config 成功"; fi
 
@@ -168,7 +244,7 @@ fi
 # ---------------------------------------------------------------- 6. 真启动
 say "启动测试（端口 ${PORT}）"
 BOOT=/tmp/dsh-preflight-boot.log
-DSH_HOME="$SB" timeout 25 node "$BIN" --profile "$PROFILE" --no-open --port "$PORT" >"$BOOT" 2>&1
+sandbox_env timeout 25 node "$BIN" --profile "$PROFILE" --no-open --port "$PORT" >"$BOOT" 2>&1
 BRC=$?
 if grep -q 'dsh web: http' "$BOOT"; then
   ok "已监听: $(grep -o 'http://[^ ]*' "$BOOT" | head -1)"
@@ -181,6 +257,43 @@ if grep -q 'startup failed' "$BOOT"; then
 fi
 if [ $BRC -ne 124 ] && [ $BRC -ne 0 ]; then warn "进程退出码 $BRC"; fi
 
+# 隔离自检：沙箱启动时不该出现 3081/3082 端口的任何尝试
+if grep -qE '3081|3082' "$BOOT"; then
+  bad "沙箱日志出现 3081/3082（Mobile Gateway / Cloudflare 监听没隔离住）:"
+  grep -E '3081|3082' "$BOOT" | head -5 | sed 's/^/    /'
+else
+  ok "无 3081/3082 监听尝试"
+fi
+
+# ---------------------------------------------------------------- 7. 隔离自检
+say "隔离自检（正式状态前后对比）"
+prod_snapshot "$SNAP_POST"
+if diff -u "$SNAP_PRE" "$SNAP_POST" > "$SB_ROOT/snap.diff"; then
+  ok "正式状态快照一致：PID / 监听端口 / guard 日志行数 / 会话文件数 / cloudflared 数"
+else
+  bad "正式状态在预检期间发生了变化:"
+  sed 's/^/    /' "$SB_ROOT/snap.diff" | head -20
+fi
+# guard 日志：只看本次新增的行（按快照里的行数切片），其 pid 必须都是正式 PID
+CTX_BEFORE=$(awk '$1=="guardl"{print $2}' "$SNAP_PRE")
+SRC_BEFORE=$(awk '$1=="guards"{print $2}' "$SNAP_PRE")
+PROD_PID=$(awk '$1=="pid"{print $2}' "$SNAP_PRE" | awk '{print $1}')
+if python3 - "$HOME/.classup/lp-pm/context_guard.jsonl" "$CTX_BEFORE" "$HOME/.classup/lp-pm/source_guard.jsonl" "$SRC_BEFORE" "$PROD_PID" <<'PY'
+import json,sys
+pairs=[(sys.argv[1],int(sys.argv[2] or 0)), (sys.argv[3],int(sys.argv[4] or 0))]
+prod=sys.argv[5]
+bad=0
+for f,n in pairs:
+    try: lines=open(f,'r',errors='ignore').read().splitlines()
+    except OSError: continue
+    for l in lines[n:]:
+        try: j=json.loads(l)
+        except Exception: continue
+        if str(j.get('pid')) != prod: bad+=1
+sys.exit(1 if bad else 0)
+PY
+then ok "guard 日志新增行的 pid 均为正式 PID（无外来注册记录）"; else bad "guard 日志新增行出现非正式 PID（预检隔离泄漏）"; fi
+
 # ---------------------------------------------------------------- 结论
 say "结论"
 if [ $FAIL -eq 0 ]; then
@@ -189,11 +302,11 @@ if [ $FAIL -eq 0 ]; then
   printf '    kill <当前 PID> && dsh web\n\n'
   printf '  回滚：ln -sfn <旧版本> %s/runtime/current\n' "$DSH_HOME_DIR"
   printf '  日志：%s  %s\n' "$DUMP" "$BOOT"
-  rm -rf "$SB"
+  rm -rf "$SB_ROOT"
   exit 0
 else
   printf '  \033[31m预检未通过\033[0m —— 不要切换。\n'
   printf '  排查顺序见 SKILL.md「故障分诊表」。日志：\n    %s\n    %s\n' "$DUMP" "$BOOT"
-  printf '  沙箱保留在 %s（排查完记得删）\n' "$SB"
+  printf '  沙箱保留在 %s（排查完记得删）\n' "$SB_ROOT"
   exit 1
 fi

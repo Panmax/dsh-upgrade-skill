@@ -72,25 +72,20 @@ npm install --no-audit --no-fund --cache "$(mktemp -d)" "@deepseek-ai/dsh@$VER"
 
 ### 阶段 B：隔离预检（最重要的一步）
 
-**永远不要在生产 DSH_HOME 上第一次启动新版本。**
+**永远不要在生产 DSH_HOME 上第一次启动新版本。用 `scripts/preflight.sh`，别照旧版手写。**
 
 ```sh
-SANDBOX=$(mktemp -d)
-cp -a "$HOME/.dsh/profiles" "$SANDBOX/"
-cp "$HOME/.dsh/settings.yaml.imported" "$SANDBOX/" 2>/dev/null
-cp -a "$HOME/.dsh/sessions" "$SANDBOX/" 2>/dev/null   # 验会话兼容性
-cp -a "$HOME/.dsh/storages" "$SANDBOX/" 2>/dev/null   # 验定时任务等状态
-
-# B1 只组装配置，先抓结构性错误
-DSH_HOME="$SANDBOX" node "$RT/node_modules/@deepseek-ai/dsh/lib/bin.js" \
-  --profile web --dump-config >/tmp/after.txt 2>/tmp/after.err
-cat /tmp/after.err
-
-# B2 真启动，换一个空闲端口
-DSH_HOME="$SANDBOX" node "$RT/node_modules/@deepseek-ai/dsh/lib/bin.js" \
-  --profile web --no-open --port 3999
-# 能一直跑住 = 成功；立刻退出并打印 "startup failed" = 失败，看下面的坑
+scripts/preflight.sh 0.3.0-rc.4 web 3999      # 默认端口 3999；不要用 3080
 ```
+
+它做的隔离（2026-12-19 起；只换 DSH_HOME 不算隔离，见坑 15）：
+
+- 临时根：`HOME=$SB/home`、`DSH_HOME=$SB/home/.dsh`、`TMPDIR=$SB/tmp`、`XDG_*=$SB/...`
+- `env -u` 清掉继承的 `DSH_*`（DSH_SESSION_ID / DSH_PROFILE_DIR / DSH_WEB_URL…）
+- 沙箱 `cordis.patch.yml` 追加 `mobile-gateway` override：`lanEnabled: false`（否则会抢 3081/3082）
+- 不复制 `storages/schedule.json`；不复制 mobile-gateway 的 device/state 文件
+- 跑完做正式状态前后快照：PID / 监听端口 / guard 日志 / 会话文件数 / cloudflared 数，一致才 PASS
+- 启动参数保留 `--no-open --port <独立端口>`（看门狗 `dsh_web._from_preflight` 靠这个识别预检）
 
 预检通过的标准（全部满足才算过）：
 
@@ -101,6 +96,9 @@ DSH_HOME="$SANDBOX" node "$RT/node_modules/@deepseek-ai/dsh/lib/bin.js" \
 | 你的插件都在 | `grep -c 'id: <你的插件 id>' /tmp/after.txt` |
 | provider 还在 | `grep -c '^      <provider>:$' /tmp/after.txt` |
 | 默认模型可解析 | 默认 model 必须出现在其 provider 的 models 列表里 |
+| 隔离自检 | 输出含「正式状态快照一致」「无 3081/3082 监听尝试」 |
+
+回归测试：`scripts/test-preflight-isolation.sh 0.3.0-rc.4 3999`
 
 ### 阶段 C：切换 + 重启
 
@@ -628,6 +626,44 @@ dsh --profile web --dump-config 2>&1 >/dev/null | grep "skipping profile bundle"
 > 0.3.0 的 skipping 警告全在 stderr——**stderr 非空 = 不算通过**（脚本已改成 bad）。
 
 
+### 坑 15：预检「隔离」不彻底 —— 只换 DSH_HOME 不算隔离
+
+**症状**（2026-12-19 实测，预检 0.3.0-rc.4 时）
+
+- 沙箱启动日志出现 `LAN listener failed: listen EADDRINUSE: address already in use 0.0.0.0:3081`、
+  `Cloudflare origin listener failed: ... 127.0.0.1:3082` —— 它去抢正式服务的 3081/3082 端口
+- `~/.classup/lp-pm/context_guard.jsonl` / `source_guard.jsonl` 多了一条
+  `{"event":"registered","pid":<沙箱 pid>}` —— 向正式环境写入了注册记录
+- 沙箱看到 `devices=1` → 读到了正式的 `~/.dsh/mobile-gateway-devices.json`（gatewayMode: persistent）
+
+**原因**：只设了 `DSH_HOME` + `--port`，但——
+
+1. 插件用 `os.homedir()` 找 `~/.dsh/...`（顶层 `mobile-gateway-devices.json` 等）和 `~/.classup/lp-pm/*`
+   → **真 HOME 没换**
+2. 进程继承了 `DSH_SESSION_ID` / `DSH_PROFILE_DIR` / `DSH_WEB_URL` / `DSH_INSTALL_DIR` 等 `DSH_*` 环境变量
+3. `dsh-plugin-mobile-gateway` 的 bundle 默认 `lanEnabled: true`（3081）；cloudflare 3082 由状态文件开
+4. 沙箱的 `storages/schedule.json` 是真实任务快照 → 可能触发正式定时任务
+5. `TMPDIR` / `XDG_*` 也还共享
+
+**判定**
+
+```sh
+grep '"event":"registered"' ~/.classup/lp-pm/*_guard.jsonl | tail   # 有没有非正式 PID 的记录
+grep -E '3081|3082' /tmp/dsh-preflight-boot.log                     # 预检日志里不该出现
+```
+
+**修复**：用 2026-12-19 之后的 `scripts/preflight.sh`，它按代价最小的隔离边界建沙箱：
+- 临时根：`HOME=$SB/home`、`DSH_HOME=$SB/home/.dsh`、`TMPDIR=$SB/tmp`、`XDG_*=$SB/...`
+- `env -u` 清掉全部继承的 `DSH_*` 变量
+- 沙箱 `cordis.patch.yml` 追加 `mobile-gateway` override（`lanEnabled: false`，其余字段照 dump 原样复述）
+- 不复制 `storages/schedule.json`；不复制 mobile-gateway 的 device/gateway/cloudflare 状态文件 → gateway disabled
+- 前后快照比对（3080 PID / 监听表 / guard 行数 / sessions 文件数 / cloudflared 数），有差异 FAIL
+- 保留 `--no-open --port 3999`（看门狗 `dsh_web._from_preflight` 认 `preflight.sh → timeout → node` 的父进程链）
+
+**回归测试**：`scripts/test-preflight-isolation.sh 0.3.0-rc.4 3999`
+（跑 preflight 前后各拍快照并 diff：PID 不变 / 监听表不变 / guard 日志新增行均为正式 PID / sessions 文件数不变 / cloudflared 数不变）
+
+
 ## 外挂 patch 模式（billion-context 的 `bili dsh` 这类）
 
 有些工具不改 profile，而是用 `--patch <file>` 在启动时叠一层。
@@ -824,6 +860,7 @@ dsh plugin --profile web add "some-plugin@1.2.3"     # 不加 ^
 | 手机端弹 `gateway/input-invalid ... wire field "request" failed boundary validation` | 坑 11（第三方网关插件写死旧 Remote 契约） |
 | bili 代理掉线（18787 无人监听），日志 `model requests go direct (uncompressed)` / `oversized request refused locally` | 外挂 patch 模式 坑 C（`bili <agent> --help` 触发代理轮换） |
 | stderr 出现 `skipping profile bundle ... is incompatible with dsh ...` | 坑 14（0.3 起 engines.dsh 强制校验，bundle 被跳过） |
+| 预检后生产 guard 日志出现非正式 PID 的 registered / 预检日志出现 3081 3082 | 坑 15（预检隔离不彻底，只换 DSH_HOME 不够） |
 
 ---
 
@@ -843,12 +880,8 @@ tar czf "$BK/sessions.tar.gz" -C "$HOME/.dsh" sessions
 # 1) 安装（空缓存，绕开坑 1）
 mkdir -p "$RT" && cd "$RT" && npm install --no-audit --no-fund --cache "$(mktemp -d)" "@deepseek-ai/dsh@$VER"
 
-# 2) 隔离预检（坑 2/3/4/5 都在这步暴露）
-SB=$(mktemp -d) && cp -a "$HOME/.dsh/profiles" "$SB/" && cp "$HOME/.dsh/settings.yaml.imported" "$SB/" 2>/dev/null
-DSH_HOME="$SB" node "$RT/node_modules/@deepseek-ai/dsh/lib/bin.js" --profile web --dump-config >/tmp/after.txt 2>/tmp/after.err
-cat /tmp/after.err
-grep '^- id:' /tmp/after.txt | sort | uniq -d      # 必须为空
-DSH_HOME="$SB" node "$RT/node_modules/@deepseek-ai/dsh/lib/bin.js" --profile web --no-open --port 3999
+# 2) 隔离预检（坑 2/3/4/5 都在这步暴露；不要自己搭只改 DSH_HOME 的沙箱 —— 见坑 15）
+scripts/preflight.sh "$VER" web 3999                # 要看到「预检通过」+「隔离自检」全 ✓ 才继续
 
 # 3) 切换（确认预检全绿再执行）
 ln -sfn "$VER" "$HOME/.dsh/runtime/current"

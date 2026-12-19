@@ -55,8 +55,11 @@ Works with any agent that loads **Agent Skills** (`SKILL.md`) — [DSH](https://
 # Is there a newer dsh? (uses curl, not npm view — see trap 1)
 ~/.agents/skills/dsh-upgrade/scripts/check-update.sh
 
-# Preflight a version in an isolated DSH_HOME — never touches production
+# Preflight a version in an isolated sandbox — never touches production
 ~/.agents/skills/dsh-upgrade/scripts/preflight.sh 0.2.2-rc.1 web 3999
+
+# Regression test: a preflight leaves production untouched (PID / ports / logs / sessions)
+~/.agents/skills/dsh-upgrade/scripts/test-preflight-isolation.sh 0.3.0-rc.4 3999
 ```
 
 `preflight.sh` will:
@@ -64,10 +67,12 @@ Works with any agent that loads **Agent Skills** (`SKILL.md`) — [DSH](https://
 1. verify the version actually exists on the registry
 2. compare the required Node version with yours
 3. install into `~/.dsh/runtime/<version>/` with a **throwaway npm cache** (defeats trap 1)
-4. copy `profiles` / `settings` / `sessions` / `storages` into a temp `DSH_HOME`
-5. run `--dump-config` and check for **duplicate row ids** and missing providers
-6. boot on a free port and watch for `startup failed`
-7. print either the exact switch commands or the triage pointer
+4. build a throwaway sandbox: its own `HOME`, `DSH_HOME`, `TMPDIR` and `XDG_*`, with inherited `DSH_*` env scrubbed
+5. copy `profiles` / `settings` / `sessions` / `storages` into it (minus `storages/schedule.json`), plus a sandbox-only override that switches off the mobile-gateway LAN listener (ports 3081/3082)
+6. run `--dump-config` and check for **duplicate row ids** and missing providers
+7. boot on a free port (`--no-open --port 3999`) and watch for `startup failed`
+8. diff snapshots taken before/after: prod PID, listening ports, guard logs, session file count must be unchanged
+9. print either the exact switch commands or the triage pointer
 
 Exit code `0` = safe to switch, `1` = do **not** switch.
 
@@ -81,15 +86,8 @@ RT="$HOME/.dsh/runtime/$VER"
 mkdir -p "$RT" && cd "$RT"
 npm install --no-audit --no-fund --cache "$(mktemp -d)" "@deepseek-ai/dsh@$VER"
 
-# isolated preflight
-SB=$(mktemp -d)
-cp -a "$HOME/.dsh/profiles" "$SB/"
-DSH_HOME="$SB" node "$RT/node_modules/@deepseek-ai/dsh/lib/bin.js" \
-  --profile web --dump-config >/tmp/after.txt 2>/tmp/after.err
-cat /tmp/after.err
-grep '^- id:' /tmp/after.txt | sort | uniq -d    # must be empty
-DSH_HOME="$SB" node "$RT/node_modules/@deepseek-ai/dsh/lib/bin.js" \
-  --profile web --no-open --port 3999
+# isolated preflight (temp HOME/DSH_HOME/TMPDIR/XDG + scrubbed DSH_* env — see scripts/preflight.sh)
+~/.agents/skills/dsh-upgrade/scripts/preflight.sh "$VER" web 3999
 
 # switch
 ln -sfn "$VER" "$HOME/.dsh/runtime/current"
@@ -107,7 +105,8 @@ dsh-upgrade/
 ├── SKILL.md                 # the skill: model, checklist, procedure, 9 traps, triage
 └── scripts/
     ├── check-update.sh      # registry check that can't be fooled by npm cache
-    └── preflight.sh         # isolated install + config + boot verification
+    ├── preflight.sh         # isolated install + config + boot verification
+    └── test-preflight-isolation.sh  # regression: before/after snapshot diff, zero production impact
 ```
 
 ## Contributing
